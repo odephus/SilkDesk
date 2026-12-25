@@ -1,0 +1,90 @@
+name: Windows build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Hosted runners supply Rust. Pin the project dependency graph with Cargo.lock.
+      - name: Configure stable MSVC toolchain
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          cargo --version
+
+      - name: Redact local build paths in compiler output and binaries
+        run: |
+          $workspace = (Get-Location).Path
+          $flags = @("--remap-path-prefix=$env:USERPROFILE=/rust-user", "--remap-path-prefix=$workspace=/silkdesk")
+          if ($env:CARGO_HOME) {
+            $flags += "--remap-path-prefix=$env:CARGO_HOME=/cargo"
+          }
+          $encoded = $flags -join [char]31
+          "CARGO_ENCODED_RUSTFLAGS=$encoded" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Fetch locked build dependencies
+        run: cargo fetch --locked
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (offline)
+        run: cargo clippy --locked --offline --all-targets -- -D warnings
+
+      - name: Run simulation and hidden-window tests (offline)
+        run: cargo test --locked --offline
+
+      - name: Build unsigned release candidate (offline)
+        run: cargo build --locked --offline --release
+
+      - name: Assemble portable test artifact and SHA-256
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'silkdesk-test-artifact'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          Copy-Item -LiteralPath 'target/release/silkdesk.exe' -Destination (Join-Path $out 'SilkDesk.exe')
+          Copy-Item -LiteralPath 'LICENSE' -Destination $out
+          $docs = Join-Path $out 'docs'
+          New-Item -ItemType Directory -Path $docs | Out-Null
+          Copy-Item -LiteralPath 'docs/THIRD_PARTY.md', 'docs/RELEASE_BETA.md' -Destination $docs
+          Copy-Item -LiteralPath 'docs/licenses' -Destination (Join-Path $docs 'licenses') -Recurse
+          $assets = Join-Path $out 'assets'
+          New-Item -ItemType Directory -Path $assets | Out-Null
+          Copy-Item -LiteralPath 'assets/MATERIAL_REFERENCES.md', 'assets/SETAE.md' -Destination $assets
+          $exe = Join-Path $out 'SilkDesk.exe'
+          $sha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Value "$sha  SilkDesk.exe" -Encoding ascii
+          # This workflow intentionally does not launch a visible desktop pet,
+          # capture computer input, upload release assets or publish a GitHub Release.
+
+      - name: Upload test artifact (not a release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: silkdesk-windows-x64-unsigned-${{ github.sha }}
+          path: ${{ runner.temp }}/silkdesk-test-artifact/
+          if-no-files-found: error
+          retention-days: 14
